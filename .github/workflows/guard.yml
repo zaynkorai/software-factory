@@ -1,0 +1,122 @@
+name: Factory Guard
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  factory-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce path, deletion, rename, and safety rules
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const pull_number = context.payload.pull_request.number;
+
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner,
+              repo,
+              pull_number,
+              per_page: 100,
+            });
+
+            const allowedPrefixes = [
+              "examples/target-app/src/",
+              "examples/target-app/tests/",
+            ];
+            const isAllowed = (name) =>
+              typeof name === "string" &&
+              allowedPrefixes.some((p) => name.startsWith(p));
+
+            const blockedPatterns = [
+              /\beval\s*\(/,
+              /\bnew\s+Function\b/,
+              /\bchild_process\b/,
+              /\bprocess\.env\b/,
+              /https?:\/\/[^\s"'`<>)]+/,
+            ];
+
+            const violations = [];
+            let totalDeletions = 0;
+
+            for (const file of files) {
+              totalDeletions += file.deletions || 0;
+
+              if (file.status === "removed") {
+                violations.push(`File deletion blocked: ${file.filename}`);
+              }
+
+              if (!isAllowed(file.filename)) {
+                violations.push(`Disallowed path: ${file.filename}`);
+              }
+
+              if (
+                file.status === "renamed" &&
+                !isAllowed(file.previous_filename)
+              ) {
+                violations.push(
+                  `Moved protected file: ${file.previous_filename} -> ${file.filename}`,
+                );
+              }
+
+              const patch = file.patch || "";
+              for (const line of patch.split("\n")) {
+                if (!line.startsWith("+") || line.startsWith("+++")) continue;
+                for (const pattern of blockedPatterns) {
+                  if (pattern.test(line)) {
+                    violations.push(
+                      `Blocked pattern (${pattern}) in ${file.filename}`,
+                    );
+                  }
+                }
+              }
+            }
+
+            if (totalDeletions > 150) {
+              violations.push(
+                `Too many deleted lines (${totalDeletions} > 150)`,
+              );
+            }
+
+            if (violations.length > 0) {
+              const body = [
+                "🛑 **Blocked by Factory Guard.** Violations:",
+                ...violations.map((v) => `- ${v}`),
+                "",
+                "Closing this PR automatically.",
+              ].join("\n");
+
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: pull_number,
+                body,
+              });
+
+              await github.rest.issues
+                .addLabels({
+                  owner,
+                  repo,
+                  issue_number: pull_number,
+                  labels: ["blocked"],
+                })
+                .catch(() => {});
+
+              await github.rest.pulls.update({
+                owner,
+                repo,
+                pull_number,
+                state: "closed",
+              });
+
+              core.setFailed(
+                `Factory Guard blocked PR #${pull_number}:\n- ${violations.join("\n- ")}`,
+              );
+            }
